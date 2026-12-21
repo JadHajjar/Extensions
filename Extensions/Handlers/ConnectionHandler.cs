@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Net;
 using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Threading.Tasks;
 
 using Timer = System.Timers.Timer;
@@ -25,6 +26,7 @@ public static class ConnectionHandler
 	private static string ipAddress;
 	private static string host;
 	private static double timer;
+	private static bool useHttpsFallback;
 
 	private static readonly string[] _dnsIps = new[]
 	{
@@ -54,11 +56,17 @@ public static class ConnectionHandler
 
 	public static void Start()
 	{
-		Start(_dnsIps[0], 15000);
+		Start(_dnsIps[0], 15000, true);
 	}
 
 	public static void Start(string host, double timer)
 	{
+		Start(host, timer, false);
+	}
+
+	private static void Start(string host, double timer, bool useHttpsFallback)
+	{
+		ConnectionHandler.useHttpsFallback = useHttpsFallback;
 		ConnectionHandler.host = host;
 		ConnectionHandler.timer = timer;
 
@@ -80,6 +88,14 @@ public static class ConnectionHandler
 		if (AssumeInternetConnectivity || CrossIO.CurrentPlatform == Platform.MacOSX)
 		{
 			State = ConnectionState.Connected;
+
+			// Keep checking the preference so turning it off resumes detection.
+			if (CrossIO.CurrentPlatform != Platform.MacOSX)
+			{
+				checkTimer.Interval = timer;
+				checkTimer.Start();
+			}
+
 			return;
 		}
 
@@ -90,9 +106,7 @@ public static class ConnectionHandler
 				State = ConnectionState.Connecting;
 			}
 
-			const int timeout = 4000;
-
-			if (new Ping().Send(host, timeout, new byte[32]).Status == IPStatus.Success)
+			if (CanPing() || (useHttpsFallback && CanReachWeb()))
 			{
 				State = ConnectionState.Connected;
 
@@ -116,6 +130,43 @@ public static class ConnectionHandler
 
 		checkTimer.Interval = IsConnected ? timer : 2500;
 		checkTimer.Start();
+	}
+
+	private static bool CanPing()
+	{
+		try
+		{
+			using var ping = new Ping();
+
+			return ping.Send(host, 4000, new byte[32]).Status == IPStatus.Success;
+		}
+		catch (Exception ex) when (ex is PingException or SocketException or NotSupportedException)
+		{
+			return false;
+		}
+	}
+
+	// Some runtimes deny ICMP even when HTTPS works. Use the default resolver's
+	// web endpoint only for the general check, never for a caller-supplied host.
+	private static bool CanReachWeb()
+	{
+		var request = (HttpWebRequest)WebRequest.Create("https://one.one.one.one/");
+		request.Method = "HEAD";
+		request.AllowAutoRedirect = false;
+		request.Timeout = 3000;
+		request.ReadWriteTimeout = 3000;
+
+		try
+		{
+			using var response = (HttpWebResponse)request.GetResponse();
+
+			return (int)response.StatusCode is >= 200 and < 400;
+		}
+		catch (WebException ex)
+		{
+			ex.Response?.Dispose();
+			return false;
+		}
 	}
 
 	public static bool CheckConnection()
