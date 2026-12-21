@@ -20,7 +20,47 @@ public class MouseDetector : IDisposable
 
 	#endregion APIs
 
-	private readonly Timer tm = new() { Interval = 10 };
+	// WinForms timers belong to the UI thread that started them.
+	[ThreadStatic]
+	private static CursorPoller currentPoller;
+
+	private CursorPoller poller;
+
+	private sealed class CursorPoller
+	{
+		private readonly Timer timer = new() { Interval = 10 };
+		private event Action<Point> Moved;
+
+		public CursorPoller()
+		{
+			timer.Tick += Tick;
+		}
+
+		public void Add(Action<Point> handler)
+		{
+			Moved += handler;
+			timer.Start();
+		}
+
+		public void Remove(Action<Point> handler)
+		{
+			Moved -= handler;
+
+			if (Moved == null)
+			{
+				timer.Dispose();
+				currentPoller = null;
+			}
+		}
+
+		private void Tick(object sender, EventArgs e)
+		{
+			if (GetCursorPos(out var p))
+			{
+				Moved?.Invoke(new Point(p.X, p.Y));
+			}
+		}
+	}
 
 	public delegate void MouseMoveDLG(object sender, Point p);
 
@@ -30,17 +70,15 @@ public class MouseDetector : IDisposable
 
 	public MouseDetector()
 	{
-		tm.Tick += new EventHandler(Tm_Tick);
-		tm.Start();
+		poller = currentPoller ??= new CursorPoller();
+		poller.Add(OnPosition);
 	}
 
-	private void Tm_Tick(object sender, EventArgs e)
+	private void OnPosition(Point point)
 	{
-		GetCursorPos(out var p);
-
-		if (p.X != lastPoint.X || p.Y != lastPoint.Y)
+		if (point != lastPoint)
 		{
-			MouseMove?.Invoke(this, lastPoint = new Point(p.X, p.Y));
+			MouseMove?.Invoke(this, lastPoint = point);
 		}
 	}
 
@@ -53,7 +91,8 @@ public class MouseDetector : IDisposable
 	{
 		if (disposing)
 		{
-			tm.Dispose();
+			poller?.Remove(OnPosition);
+			poller = null;
 			MouseMove = null;
 			GC.SuppressFinalize(this);
 		}
