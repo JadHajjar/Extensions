@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Configuration;
 using System.Drawing;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
@@ -20,7 +21,98 @@ public class MouseDetector : IDisposable
 
 	#endregion APIs
 
-	private readonly Timer tm = new() { Interval = 10 };
+	// WinForms timers belong to the UI thread that started them.
+	[ThreadStatic]
+	private static CursorPoller currentPoller;
+
+	private CursorPoller poller;
+
+	private sealed class CursorPoller : IMessageFilter
+	{
+		private const int ActiveInterval = 10;
+		private const int IdleInterval = 80;
+		private const int IdleTicks = 100;
+		private readonly Timer timer = new() { Interval = ActiveInterval };
+		private readonly bool reduceIdlePolling;
+		private Point previous;
+		private int stationaryTicks;
+		private event Action<Point> Moved;
+
+		public CursorPoller()
+		{
+			timer.Tick += Tick;
+
+			if (bool.TryParse(ConfigurationManager.AppSettings["Extensions.MouseDetector.ReduceIdlePolling"], out reduceIdlePolling) && reduceIdlePolling)
+			{
+				Application.AddMessageFilter(this);
+			}
+		}
+
+		public void Add(Action<Point> handler)
+		{
+			Moved += handler;
+			Wake();
+			timer.Start();
+		}
+
+		public void Remove(Action<Point> handler)
+		{
+			Moved -= handler;
+
+			if (Moved == null)
+			{
+				if (reduceIdlePolling)
+				{
+					Application.RemoveMessageFilter(this);
+				}
+
+				timer.Dispose();
+				currentPoller = null;
+			}
+		}
+
+		private void Wake()
+		{
+			stationaryTicks = 0;
+			timer.Interval = ActiveInterval;
+		}
+
+		public bool PreFilterMessage(ref Message m)
+		{
+			// Restore normal tracking on client and non-client mouse movement.
+			if (timer.Interval == IdleInterval && m.Msg is 0x0200 or 0x00A0)
+			{
+				Wake();
+			}
+
+			return false;
+		}
+
+		private void Tick(object sender, EventArgs e)
+		{
+			if (!GetCursorPos(out var p))
+			{
+				return;
+			}
+
+			var point = new Point(p.X, p.Y);
+
+			if (reduceIdlePolling)
+			{
+				if (point != previous)
+				{
+					previous = point;
+					Wake();
+				}
+				else if (stationaryTicks < IdleTicks && ++stationaryTicks == IdleTicks)
+				{
+					timer.Interval = IdleInterval;
+				}
+			}
+
+			Moved?.Invoke(point);
+		}
+	}
 
 	public delegate void MouseMoveDLG(object sender, Point p);
 
@@ -30,17 +122,15 @@ public class MouseDetector : IDisposable
 
 	public MouseDetector()
 	{
-		tm.Tick += new EventHandler(Tm_Tick);
-		tm.Start();
+		poller = currentPoller ??= new CursorPoller();
+		poller.Add(OnPosition);
 	}
 
-	private void Tm_Tick(object sender, EventArgs e)
+	private void OnPosition(Point point)
 	{
-		GetCursorPos(out var p);
-
-		if (p.X != lastPoint.X || p.Y != lastPoint.Y)
+		if (point != lastPoint)
 		{
-			MouseMove?.Invoke(this, lastPoint = new Point(p.X, p.Y));
+			MouseMove?.Invoke(this, lastPoint = point);
 		}
 	}
 
@@ -53,7 +143,8 @@ public class MouseDetector : IDisposable
 	{
 		if (disposing)
 		{
-			tm.Dispose();
+			poller?.Remove(OnPosition);
+			poller = null;
 			MouseMove = null;
 			GC.SuppressFinalize(this);
 		}
